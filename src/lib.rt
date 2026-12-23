@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-ecs`: Pure-Rattle Generational Sparse-Set Entity Component System (`EcsWorld`).
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - ABA-safe generational `EntityId` allocator (`spawn`, `despawn`, `is_alive`)
+//! - $O(1)$ cache-friendly swap-remove `SparseSet<T>` dense component storage
+//! - Multi-component join helper for deterministic simulation & tick-driven systems.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+/// ABA-safe generational entity handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntityId {
+    pub index: u32,
+    pub generation: u32,
+}
+
+/// Entity registry with recycled indices and monotonic generation counters.
+#[derive(Clone, Debug, Default)]
+pub struct EntityAllocator {
+    generations: Vec<u32>,
+    alive: Vec<bool>,
+    free_list: Vec<u32>,
+    alive_count: usize,
+}
+
+impl EntityAllocator {
+    pub fn new() -> EntityAllocator {
+        EntityAllocator::default()
+    }
+
+    pub fn spawn(&mut self) -> EntityId {
+        self.alive_count += 1;
+        if let Some(idx) = self.free_list.pop() {
+            self.alive[idx as usize] = true;
+            EntityId {
+                index: idx,
+                generation: self.generations[idx as usize],
+            }
+        } else {
+            let idx = self.generations.len() as u32;
+            self.generations.push(1);
+            self.alive.push(true);
+            EntityId { index: idx, generation: 1 }
+        }
+    }
+
+    pub fn despawn(&mut self, id: EntityId) -> bool {
+        let i = id.index as usize;
+        if i >= self.alive.len() || !self.alive[i] || self.generations[i] != id.generation {
+            return false;
+        }
+        self.alive[i] = false;
+        self.generations[i] = self.generations[i].wrapping_add(1);
+        self.free_list.push(id.index);
+        self.alive_count -= 1;
+        true
+    }
+
+    pub fn is_alive(&self, id: EntityId) -> bool {
+        let i = id.index as usize;
+        i < self.alive.len() && self.alive[i] && self.generations[i] == id.generation
+    }
+
+    pub fn alive_count(&self) -> usize {
+        self.alive_count
+    }
+}
+
+/// Dense-packed $O(1)$ swap-remove Sparse-Set storage for component type `T`.
+#[derive(Clone, Debug)]
+pub struct SparseSet<T> {
+    sparse: Vec<Option<usize>>,
+    dense_entities: Vec<EntityId>,
+    dense_values: Vec<T>,
+}
+
+impl<T> SparseSet<T> {
+    pub fn new() -> SparseSet<T> {
+        SparseSet {
+            sparse: Vec::new(),
+            dense_entities: Vec::new(),
+            dense_values: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.dense_values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dense_values.is_empty()
+    }
+
+    pub fn insert(&mut self, id: EntityId, value: T) -> Option<T> {
+        let idx = id.index as usize;
+        if idx >= self.sparse.len() {
+            self.sparse.resize(idx + 1, None);
+        }
+        if let Some(dense_pos) = self.sparse[idx] {
+            if self.dense_entities[dense_pos] == id {
+                return Some(core::mem::replace(&mut self.dense_values[dense_pos], value));
+            }
+            // Stale generation occupies slot: overwrite
+            self.dense_entities[dense_pos] = id;
+            self.dense_values[dense_pos] = value;
+            return None;
+        }
+        let pos = self.dense_values.len();
+        self.sparse[idx] = Some(pos);
+        self.dense_entities.push(id);
+        self.dense_values.push(value);
+        None
+    }
+
+    pub fn get(&self, id: EntityId) -> Option<&T> {
+        let pos = (*self.sparse.get(id.index as usize)?)?;
+        if self.dense_entities[pos] == id {
+            Some(&self.dense_values[pos])
+        } else {
+            None
+        }
+    }
+
+    pub fn get_mut(&mut self, id: EntityId) -> Option<&mut T> {
+        let pos = (*self.sparse.get(id.index as usize)?)?;
+        if self.dense_entities[pos] == id {
+            Some(&mut self.dense_values[pos])
+        } else {
+            None
+        }
+    }
+
+    pub fn remove(&mut self, id: EntityId) -> Option<T> {
+        let idx = id.index as usize;
+        let pos = (*self.sparse.get(idx)?)?;
+        if self.dense_entities[pos] != id {
+            return None;
+        }
+        self.sparse[idx] = None;
+        let last_idx = self.dense_values.len() - 1;
+        let removed = self.dense_values.swap_remove(pos);
+        let _ = self.dense_entities.swap_remove(pos);
+        if pos < last_idx {
+            let moved_id = self.dense_entities[pos];
+            self.sparse[moved_id.index as usize] = Some(pos);
+        }
+        Some(removed)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (EntityId, &T)> {
+        self.dense_entities.iter().copied().zip(self.dense_values.iter())
+    }
+}
+
+/// Joins two component sparse sets, returning `(EntityId, &A, &B)` pairs matching alive entities.
+pub fn join2<'a, A, B>(
+    alloc: &EntityAllocator,
+    a: &'a SparseSet<A>,
+    b: &'a SparseSet<B>,
+) -> Vec<(EntityId, &'a A, &'a B)> {
+    let mut out = Vec::new();
+    for (id, va) in a.iter() {
+        if alloc.is_alive(id) {
+            if let Some(vb) = b.get(id) {
+                out.push((id, va, vb));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ecs_generational_aba_safety_sparse_set_swap_remove_and_join2() {
+        let mut alloc = EntityAllocator::new();
+        let e1 = alloc.spawn();
+        let e2 = alloc.spawn();
+        assert_eq!(alloc.alive_count(), 2);
+
+        let mut health: SparseSet<i32> = SparseSet::new();
+        let mut weight: SparseSet<u32> = SparseSet::new();
+        health.insert(e1, 100);
+        health.insert(e2, 80);
+        weight.insert(e2, 5);
+
+        assert_eq!(join2(&alloc, &health, &weight), vec![(e2, &80, &5)]);
+
+        // Despawn e1 and recycle index into e3 (generation increments -> e1 stale!)
+        assert!(alloc.despawn(e1));
+        assert!(!alloc.is_alive(e1));
+        let e3 = alloc.spawn();
+        assert_eq!(e3.index, e1.index);
+        assert_ne!(e3.generation, e1.generation);
+        assert!(health.get(e3).is_none());
+        assert_eq!(health.remove(e1), Some(100));
+        assert_eq!(health.get(e2), Some(&80));
+    }
+}
